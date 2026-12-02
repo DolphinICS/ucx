@@ -92,7 +92,7 @@ void uct_pcie_segment_remove_available(sci_local_segment_t segment,
  *
  * @return UCS_OK on success, UCS_ERR_BUSY with the SISCI error in
  *         connect_error if the connect failed (not logged),
- *         UCS_ERR_NO_RESOURCE if mapping failed.
+ *         UCS_ERR_IO_ERROR if mapping failed.
  */
 ucs_status_t
 uct_pcie_segment_try_connect(sci_desc_t sd, unsigned int node_id,
@@ -121,7 +121,7 @@ uct_pcie_segment_try_connect(sci_desc_t sd, unsigned int node_id,
  * @param [out] buf_p          Local VA of the mapping.
  *
  * @return UCS_OK on success, UCS_ERR_TIMED_OUT if the connect never succeeded,
- *         UCS_ERR_NO_RESOURCE if mapping failed.
+ *         UCS_ERR_IO_ERROR if mapping failed.
  */
 ucs_status_t
 uct_pcie_segment_connect(sci_desc_t sd, unsigned int node_id,

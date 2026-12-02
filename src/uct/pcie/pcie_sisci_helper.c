@@ -232,7 +232,7 @@ uct_pcie_segment_try_connect(sci_desc_t sd, unsigned int node_id,
 
 err_disconnect_segment:
     SCIDisconnectSegment(segment, UCT_PCIE_NO_FLAGS, &sci_error);
-    return UCS_ERR_NO_RESOURCE;
+    return UCS_ERR_IO_ERROR;
 }
 
 ucs_status_t
