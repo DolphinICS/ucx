@@ -77,19 +77,15 @@ typedef struct {
 
 /* Connection state in an EP's ctl slot, written by the peer */
 typedef enum {
-    UCT_PCIE_CONN_NONE,     /* No answer yet */
-    UCT_PCIE_CONN_ACCEPTED, /* recv_seg_id is valid, acks follow */
-    UCT_PCIE_CONN_REFUSED,  /* The peer won't write the slot again */
-    UCT_PCIE_CONN_CLOSED    /* The peer has closed its side and won't write the
-                             * slot again */
+    UCT_PCIE_CONN_NONE,  /* The peer may still write the slot */
+    UCT_PCIE_CONN_CLOSED /* The peer has closed its side and won't write the
+                          * slot again */
 } uct_pcie_conn_state_t;
 
-/* One EP's slot in its iface's control segment, written by the peer */
+/* One EP's slot in its iface's control segment, written by the peer once it
+ * has accepted the EP's connection request */
 typedef struct {
     volatile uint64_t ep_conn_ack;
-    /* Answer to the connection request: the receive segment the peer created
-     * for this EP. recv_seg_id is written before conn_state. */
-    volatile uint32_t recv_seg_id;
     volatile uint32_t conn_state; /* uct_pcie_conn_state_t */
 } uct_pcie_ctl_t;
 
@@ -98,7 +94,7 @@ typedef enum {
     UCT_PCIE_CTL_SLOT_FREE,
     UCT_PCIE_CTL_SLOT_IN_USE, /* By an EP */
     UCT_PCIE_CTL_SLOT_CLOSING /* EP destroyed, the peer may still write the
-                               * slot until it's REFUSED or CLOSED */
+                               * slot until it's CLOSED */
 } uct_pcie_ctl_slot_state_t;
 
 typedef struct {
@@ -146,12 +142,23 @@ typedef struct {
     int ep_conn_index;
 } uct_pcie_conn_req_t;
 
+/* State of an inbox slot. The initiator writes REQUESTED and FREE, the peer
+ * writes the answer. */
+typedef enum {
+    UCT_PCIE_INBOX_FREE,
+    UCT_PCIE_INBOX_REQUESTED,
+    UCT_PCIE_INBOX_ACCEPTED, /* recv_seg_id is valid */
+    UCT_PCIE_INBOX_REFUSED
+} uct_pcie_inbox_state_t;
+
 /* The initiator iface's slot in the peer's inbox. The initiator writes request,
- * then sets pending and triggers the peer's interrupt. The peer clears pending
- * once it has handled the request. */
+ * then REQUESTED, and triggers the peer's interrupt. The peer answers here, in
+ * its own memory. The initiator reads the answer through its mapping and sets
+ * the slot FREE. */
 typedef struct {
     uct_pcie_conn_req_t request;
-    volatile uint32_t   pending;
+    volatile uint32_t   recv_seg_id; /* Written before ACCEPTED */
+    volatile uint32_t   state; /* uct_pcie_inbox_state_t */
 } uct_pcie_inbox_slot_t;
 
 typedef struct {
@@ -210,8 +217,6 @@ typedef struct {
     sci_desc_t                 vdev_ctl; /* control segment connections */
     sci_desc_t                 vdev_setup; /* peer inbox and interrupt,
                                             * during a connection request */
-    sci_desc_t                 vdev_refuse; /* peer ctl slot, while refusing
-                                             * its request */
 
     /* Protects sci_cds slot allocation: the connection handler on the SISCI
      * callback thread reserves, progress releases. */
@@ -224,7 +229,7 @@ typedef struct {
     ucs_list_link_t            connecting_eps;
 
     /* Owner of each slot in ctls. A CLOSING slot is freed once the peer has
-     * written REFUSED or CLOSED into it, see uct_pcie_iface_ctl_slot_get. */
+     * written CLOSED into it, see uct_pcie_iface_ctl_slot_get. */
     uct_pcie_ctl_slot_state_t  ctl_slot_state[UCT_PCIE_MAX_EPS];
 
     /* Control segment: a local segment that remote EPs map and write
@@ -240,6 +245,9 @@ ucs_status_t
 uct_pcie_iface_ctl_slot_get(uct_pcie_iface_t *iface, unsigned int *index_p);
 
 void uct_pcie_iface_ctl_slot_put(uct_pcie_iface_t *iface, unsigned int index,
-                                 int request_sent);
+                                 int peer_may_write);
+
+void uct_pcie_iface_ctl_slot_refused(uct_pcie_iface_t *iface,
+                                     const uct_pcie_conn_req_t *request);
 
 #endif
