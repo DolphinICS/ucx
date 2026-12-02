@@ -854,18 +854,20 @@ void uct_pcie_ep_pending_purge(uct_ep_h tl_ep, uct_pending_purge_callback_t cb,
 ucs_status_t uct_pcie_ep_flush(uct_ep_h tl_ep, unsigned flags,
                                uct_completion_t *comp)
 {
-    uct_pcie_ep_t *ep = ucs_derived_of(tl_ep, uct_pcie_ep_t);
+    uct_pcie_ep_t *ep       = ucs_derived_of(tl_ep, uct_pcie_ep_t);
+    uct_pcie_iface_t *iface = ucs_derived_of(tl_ep->iface, uct_pcie_iface_t);
+    uct_pcie_ctl_t *ctl     = &iface->ctls[ep->ep_conn_index];
     ucs_status_t status;
 
-    /* Sends are done when they return, so only sends that haven't gone out
-     * yet are left to wait for */
+    /* Sends are done when they return. With the ring full, sends go to
+     * pending and the flush is queued behind them. */
     if (!(flags & UCT_FLUSH_FLAG_CANCEL)) {
         status = uct_pcie_ep_check_conn(ep);
         if (status != UCS_OK) {
             return status;
         }
 
-        if (!ucs_arbiter_group_is_empty(&ep->pending_q)) {
+        if (ep->ep_conn_seq_num - ctl->ep_conn_ack > iface->packet_queue_len) {
             return UCS_ERR_NO_RESOURCE;
         }
     }
