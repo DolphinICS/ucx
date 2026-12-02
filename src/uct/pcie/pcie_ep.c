@@ -95,7 +95,7 @@ uct_pcie_ep_send_conn_request(uct_pcie_ep_t *ep, const char **busy_reason)
     if (sci_error != SCI_ERR_OK) {
         ucs_error("SCITriggerInterrupt failed: %s",
                   SCIGetErrorString(sci_error));
-        status = UCS_ERR_NO_RESOURCE;
+        status = UCS_ERR_IO_ERROR;
     }
 
     goto out_disconnect_interrupt;
