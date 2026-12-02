@@ -13,10 +13,15 @@
 
 /* How far a connecting EP is, see uct_pcie_ep_progress_connect */
 typedef enum {
-    UCT_PCIE_EP_CONN_QUEUED,  /* Behind other EPs in connecting_eps */
-    UCT_PCIE_EP_CONN_SENDING, /* Trying to send the connection request */
-    UCT_PCIE_EP_CONN_WAITING  /* Request in the peer's inbox, so the peer may
-                               * write the ctl slot. Kept after the answer. */
+    UCT_PCIE_EP_CONN_QUEUED,   /* Behind other EPs in connecting_eps */
+    UCT_PCIE_EP_CONN_SENDING,  /* Trying to send the connection request */
+    UCT_PCIE_EP_CONN_WAITING,  /* Request in the peer's inbox, waiting for the
+                                * answer. The peer may accept and write the
+                                * ctl slot. */
+    UCT_PCIE_EP_CONN_ACCEPTED, /* The peer accepted and writes the ctl slot.
+                                * Kept after the receive segment is mapped. */
+    UCT_PCIE_EP_CONN_REFUSED   /* The peer refused, and never wrote the ctl
+                                * slot */
 } uct_pcie_ep_conn_step_t;
 
 typedef struct {
@@ -45,6 +50,11 @@ typedef struct {
     uct_pcie_ep_conn_step_t conn_step;
     /* When to give up on the handshake, set when sending starts */
     ucs_time_t           conn_deadline;
+    /* This iface's slot in the peer's inbox, mapped while waiting for the
+     * answer. NULL when not mapped. */
+    sci_remote_segment_t inbox_segment;
+    sci_map_t            inbox_map;
+    volatile uct_pcie_inbox_slot_t *inbox_slot;
     /* In the iface's connecting_eps while conn_status is UCS_INPROGRESS */
     ucs_list_link_t      conn_list;
 

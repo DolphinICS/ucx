@@ -13,11 +13,18 @@
 
 #include <uct/base/uct_iov.inl>
 
+/* Unmap this iface's slot in the peer's inbox */
+static void uct_pcie_ep_inbox_disconnect(uct_pcie_ep_t *ep)
+{
+    ep->inbox_slot = NULL;
+    uct_pcie_segment_disconnect(ep->inbox_segment, ep->inbox_map);
+}
+
 /* Write a connection request into this iface's slot in the peer's inbox and
  * trigger the peer's connection interrupt. Returns UCS_ERR_BUSY, with the
  * reason in busy_reason, if that can't be done yet; the caller tries again on
- * a later call. Moves the EP to UCT_PCIE_EP_CONN_WAITING once the request is
- * written. */
+ * a later call. Once the request is written, the EP keeps the slot mapped to
+ * read the answer, and moves to UCT_PCIE_EP_CONN_WAITING. */
 static ucs_status_t
 uct_pcie_ep_send_conn_request(uct_pcie_ep_t *ep, const char **busy_reason)
 {
@@ -29,9 +36,11 @@ uct_pcie_ep_send_conn_request(uct_pcie_ep_t *ep, const char **busy_reason)
     volatile uct_pcie_inbox_slot_t *slot;
     sci_remote_interrupt_t req_interrupt;
     sci_remote_segment_t inbox_segment;
+    uct_pcie_conn_req_t late_request;
     sci_map_t inbox_map;
     ucs_status_t status;
     sci_error_t sci_error;
+    uint32_t state;
 
     SCIConnectInterrupt(iface->vdev_setup, &req_interrupt, ep->remote_node_id,
                         UCT_PCIE_LOCAL_ADAPTER_NO, ep->remote_interrupt_no,
@@ -53,34 +62,43 @@ uct_pcie_ep_send_conn_request(uct_pcie_ep_t *ep, const char **busy_reason)
         goto out_disconnect_interrupt;
     }
 
-    /* A read over PCIe, but only once per connection */
-    if (slot->pending) {
-        *busy_reason = "the peer has not handled the previous request yet";
+    /* A read over PCIe, but only once per request. An answer still in the slot
+     * is for an earlier request whose EP gave up waiting. A late ACCEPTED
+     * needs nothing: the peer closes that connection itself. */
+    state = slot->state;
+    if (state == UCT_PCIE_INBOX_REQUESTED) {
+        *busy_reason = "the peer has not answered the previous request yet";
         status       = UCS_ERR_BUSY;
         goto out_disconnect_inbox;
+    } else if (state == UCT_PCIE_INBOX_REFUSED) {
+        late_request = slot->request;
+        uct_pcie_iface_ctl_slot_refused(iface, &late_request);
     }
 
     slot->request.node_id        = iface->device_addr;
     slot->request.ctl_segment_id = iface->ctl_segment_id;
     slot->request.ep_conn_index  = ep->ep_conn_index;
 
-    /* The peer checks pending first, so the request has to land before it */
+    /* The peer checks the state first, so the request has to land before it */
     SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
-    slot->pending = 1;
+    slot->state = UCT_PCIE_INBOX_REQUESTED;
     SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
 
-    /* The peer may answer into this EP's ctl slot from now on, even if the
-     * trigger below fails */
-    ep->conn_step = UCT_PCIE_EP_CONN_WAITING;
+    /* The answer comes back in the slot, so it stays mapped until it's read */
+    ep->inbox_segment = inbox_segment;
+    ep->inbox_map     = inbox_map;
+    ep->inbox_slot    = slot;
+    ep->conn_step     = UCT_PCIE_EP_CONN_WAITING;
 
-    /* Runs uct_pcie_iface_conn_handler on the peer, which answers in this EP's
-     * ctl slot */
+    /* Runs uct_pcie_iface_conn_handler on the peer */
     SCITriggerInterrupt(req_interrupt, UCT_PCIE_NO_FLAGS, &sci_error);
     if (sci_error != SCI_ERR_OK) {
         ucs_error("SCITriggerInterrupt failed: %s",
                   SCIGetErrorString(sci_error));
         status = UCS_ERR_NO_RESOURCE;
     }
+
+    goto out_disconnect_interrupt;
 
 out_disconnect_inbox:
     uct_pcie_segment_disconnect(inbox_segment, inbox_map);
@@ -91,6 +109,55 @@ out_disconnect_interrupt:
                  SCIGetErrorString(sci_error));
     }
 
+    return status;
+}
+
+/* Read the peer's answer from the inbox slot. Returns UCS_INPROGRESS while
+ * there is none and the deadline hasn't passed. Once the answer is read, the
+ * slot is FREE again and unmapped. */
+static ucs_status_t uct_pcie_ep_read_answer(uct_pcie_ep_t *ep)
+{
+    volatile uct_pcie_inbox_slot_t *slot = ep->inbox_slot;
+    ucs_status_t status;
+    uint32_t state;
+
+    /* A read over PCIe, once per progress call while waiting */
+    state = slot->state;
+    if (state == UCT_PCIE_INBOX_REQUESTED) {
+        if (ucs_get_time() < ep->conn_deadline) {
+            return UCS_INPROGRESS;
+        }
+
+        /* The next request finds a late answer, see
+         * uct_pcie_ep_send_conn_request */
+        ucs_error("ep %p: no answer to connection request from node %u after"
+                  " %d ms", ep, ep->remote_node_id,
+                  UCT_PCIE_CONNECT_TIMEOUT_MS);
+        uct_pcie_ep_inbox_disconnect(ep);
+        return UCS_ERR_ENDPOINT_TIMEOUT;
+    }
+
+    if (state == UCT_PCIE_INBOX_ACCEPTED) {
+        /* recv_seg_id was written before the state */
+        ucs_memory_cpu_load_fence();
+        ep->remote_seg_id = slot->recv_seg_id;
+        ep->conn_step     = UCT_PCIE_EP_CONN_ACCEPTED;
+        status            = UCS_OK;
+    } else if (state == UCT_PCIE_INBOX_REFUSED) {
+        ucs_error("ep %p: node %u refused the connection", ep,
+                  ep->remote_node_id);
+        ep->conn_step = UCT_PCIE_EP_CONN_REFUSED;
+        status        = UCS_ERR_REJECTED;
+    } else {
+        ucs_error("ep %p: node %u closed the connection before it was set up",
+                  ep, ep->remote_node_id);
+        uct_pcie_ep_inbox_disconnect(ep);
+        return UCS_ERR_CONNECTION_RESET;
+    }
+
+    slot->state = UCT_PCIE_INBOX_FREE;
+    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    uct_pcie_ep_inbox_disconnect(ep);
     return status;
 }
 
@@ -148,6 +215,7 @@ static UCS_CLASS_INIT_FUNC(uct_pcie_ep_t, const uct_ep_params_t *params)
     self->remote_inbox_seg_id = iface_addr->inbox_seg_id;
     self->conn_step           = UCT_PCIE_EP_CONN_QUEUED;
     self->conn_status         = UCS_INPROGRESS;
+    self->inbox_slot          = NULL;
     self->is_connected        = 1;
     ucs_list_add_tail(&iface->connecting_eps, &self->conn_list);
 
@@ -161,9 +229,7 @@ ucs_status_t uct_pcie_ep_progress_connect(uct_pcie_ep_t *ep)
 {
     uct_pcie_iface_t *iface = ucs_derived_of(ep->super.super.iface,
                                              uct_pcie_iface_t);
-    uct_pcie_ctl_t *ctl     = &iface->ctls[ep->ep_conn_index];
     const char *busy_reason = NULL;
-    uint32_t conn_state;
     ucs_status_t status;
     sci_error_t sci_error;
 
@@ -193,32 +259,14 @@ ucs_status_t uct_pcie_ep_progress_connect(uct_pcie_ep_t *ep)
         goto out;
     }
 
-    conn_state = ctl->conn_state;
-    if (conn_state == UCT_PCIE_CONN_NONE) {
-        if (ucs_get_time() < ep->conn_deadline) {
+    if (ep->conn_step == UCT_PCIE_EP_CONN_WAITING) {
+        status = uct_pcie_ep_read_answer(ep);
+        if (status == UCS_INPROGRESS) {
             return UCS_INPROGRESS;
+        } else if (status != UCS_OK) {
+            goto out;
         }
-
-        ucs_error("ep %p: no answer to connection request from node %u after"
-                  " %d ms", ep, ep->remote_node_id,
-                  UCT_PCIE_CONNECT_TIMEOUT_MS);
-        status = UCS_ERR_ENDPOINT_TIMEOUT;
-        goto out;
-    } else if (conn_state == UCT_PCIE_CONN_REFUSED) {
-        ucs_error("ep %p: node %u refused the connection", ep,
-                  ep->remote_node_id);
-        status = UCS_ERR_REJECTED;
-        goto out;
-    } else if (conn_state != UCT_PCIE_CONN_ACCEPTED) {
-        ucs_error("ep %p: node %u closed the connection before it was set up",
-                  ep, ep->remote_node_id);
-        status = UCS_ERR_CONNECTION_RESET;
-        goto out;
     }
-
-    /* recv_seg_id was written before conn_state */
-    ucs_memory_cpu_load_fence();
-    ep->remote_seg_id = ctl->recv_seg_id;
 
     /* Map the receive segment the peer created for this EP (AM ring). Only
      * before the deadline: the peer frees a connection that isn't mapped by
@@ -277,6 +325,10 @@ static UCS_CLASS_CLEANUP_FUNC(uct_pcie_ep_t)
         ucs_list_del(&self->conn_list);
     }
 
+    if (self->inbox_slot != NULL) {
+        uct_pcie_ep_inbox_disconnect(self);
+    }
+
     if (self->conn_status == UCS_OK) {
         self->remote_seg_buf = NULL;
         uct_pcie_segment_disconnect(self->remote_segment,
@@ -289,7 +341,9 @@ static UCS_CLASS_CLEANUP_FUNC(uct_pcie_ep_t)
     }
 
     uct_pcie_iface_ctl_slot_put(iface, self->ep_conn_index,
-                                self->conn_step == UCT_PCIE_EP_CONN_WAITING);
+                                (self->conn_step == UCT_PCIE_EP_CONN_WAITING) ||
+                                (self->conn_step ==
+                                 UCT_PCIE_EP_CONN_ACCEPTED));
 }
 
 UCS_CLASS_DEFINE(uct_pcie_ep_t, uct_base_ep_t);

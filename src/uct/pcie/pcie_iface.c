@@ -89,10 +89,9 @@ uct_pcie_iface_ctl_slot_get(uct_pcie_iface_t *iface, unsigned int *index_p)
     for (i = 0; i < iface->max_eps; i++) {
         ctl = &iface->ctls[i];
 
-        /* The peer is done with a closing slot once it's REFUSED or CLOSED */
+        /* The peer is done with a closing slot once it's CLOSED */
         if ((iface->ctl_slot_state[i] == UCT_PCIE_CTL_SLOT_CLOSING) &&
-            ((ctl->conn_state == UCT_PCIE_CONN_REFUSED) ||
-             (ctl->conn_state == UCT_PCIE_CONN_CLOSED))) {
+            (ctl->conn_state == UCT_PCIE_CONN_CLOSED)) {
             iface->ctl_slot_state[i] = UCT_PCIE_CTL_SLOT_FREE;
         }
 
@@ -107,21 +106,33 @@ uct_pcie_iface_ctl_slot_get(uct_pcie_iface_t *iface, unsigned int *index_p)
 
     /* No peer writes a free slot */
     ctl->ep_conn_ack         = 0;
-    ctl->recv_seg_id         = 0;
     ctl->conn_state          = UCT_PCIE_CONN_NONE;
     iface->ctl_slot_state[i] = UCT_PCIE_CTL_SLOT_IN_USE;
     *index_p                 = i;
     return UCS_OK;
 }
 
-/* Give back a destroyed EP's slot. Once the request is out, the peer may still
- * answer or ack into the slot, so it stays closing until the peer writes
- * REFUSED or CLOSED. */
+/* Give back a destroyed EP's slot. If the peer may have accepted the EP, it can
+ * still ack into the slot, so it stays closing until the peer writes CLOSED. */
 void uct_pcie_iface_ctl_slot_put(uct_pcie_iface_t *iface, unsigned int index,
-                                 int request_sent)
+                                 int peer_may_write)
 {
-    iface->ctl_slot_state[index] = request_sent ? UCT_PCIE_CTL_SLOT_CLOSING :
-                                                  UCT_PCIE_CTL_SLOT_FREE;
+    iface->ctl_slot_state[index] = peer_may_write ? UCT_PCIE_CTL_SLOT_CLOSING :
+                                                    UCT_PCIE_CTL_SLOT_FREE;
+}
+
+/* The peer refused a request after its EP gave up waiting, so it never wrote
+ * the EP's slot. The request may be from an earlier iface on this index. */
+void uct_pcie_iface_ctl_slot_refused(uct_pcie_iface_t *iface,
+                                     const uct_pcie_conn_req_t *request)
+{
+    unsigned int index = request->ep_conn_index;
+
+    if ((request->ctl_segment_id == iface->ctl_segment_id) &&
+        (index < iface->max_eps) &&
+        (iface->ctl_slot_state[index] == UCT_PCIE_CTL_SLOT_CLOSING)) {
+        iface->ctl_slot_state[index] = UCT_PCIE_CTL_SLOT_FREE;
+    }
 }
 
 /* SISCI callback for an incoming connection's receive segment. Runs on the
@@ -169,35 +180,13 @@ static void uct_pcie_iface_conn_desc_close(uct_pcie_iface_t *iface,
     uct_pcie_iface_conn_desc_release(iface, cd_index);
 }
 
-/* Refuse a request when every connection descriptor is taken, so the EP fails
- * at once and its iface can reuse the ctl slot. vdev_ctl holds a connection per
- * descriptor already, so this one goes on its own descriptor. */
-static void uct_pcie_iface_refuse(uct_pcie_iface_t *iface,
-                                  const uct_pcie_conn_req_t *request)
+/* Answer the request in an inbox slot: map the initiator EP's ctl slot for the
+ * acks, create a receive segment for the EP and answer in the inbox slot, which
+ * is this iface's own memory. Any failure answers REFUSED. */
+static void
+uct_pcie_iface_accept(uct_pcie_iface_t *iface, uct_pcie_inbox_slot_t *slot)
 {
-    sci_remote_segment_t ctl_segment;
-    sci_map_t ctl_segment_map;
-    uct_pcie_ctl_t *ctl;
-    ucs_status_t status;
-
-    status = uct_pcie_segment_connect(
-            iface->vdev_refuse, request->node_id, request->ctl_segment_id,
-            request->ep_conn_index * sizeof(*ctl), sizeof(*ctl), NULL, NULL,
-            &ctl_segment, &ctl_segment_map, (volatile void**)&ctl);
-    if (status != UCS_OK) {
-        return;
-    }
-
-    ctl->conn_state = UCT_PCIE_CONN_REFUSED;
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
-    uct_pcie_segment_disconnect(ctl_segment, ctl_segment_map);
-}
-
-/* Handle one connection request: map the peer EP's ctl slot, create a receive
- * segment for the EP and answer in the ctl slot */
-static void uct_pcie_iface_accept(uct_pcie_iface_t *iface,
-                                  const uct_pcie_conn_req_t *request)
-{
+    const uct_pcie_conn_req_t *request = &slot->request;
     unsigned int sci_cd_index;
     uct_pcie_conn_desc_t *sci_cd;
     ucs_status_t status;
@@ -205,14 +194,12 @@ static void uct_pcie_iface_accept(uct_pcie_iface_t *iface,
     status = uct_pcie_iface_conn_desc_reserve(iface, &sci_cd_index);
     if (status != UCS_OK) {
         ucs_error("number of endpoints exceeds limit %u", iface->max_eps);
-        uct_pcie_iface_refuse(iface, request);
-        return;
+        goto err_refuse;
     }
 
     sci_cd = &(iface->sci_cds[sci_cd_index]);
 
-    /* The peer EP's ctl slot takes the answer and the acks. Without it there
-     * is nowhere to answer. */
+    /* The acks go to the peer EP's ctl slot */
     status = uct_pcie_segment_connect(
             iface->vdev_ctl, request->node_id, request->ctl_segment_id,
             request->ep_conn_index * sizeof(*sci_cd->ctl_buf),
@@ -231,7 +218,7 @@ static void uct_pcie_iface_accept(uct_pcie_iface_t *iface,
             &sci_cd->recv_segment_map, &sci_cd->recv_segment_id,
             (void**)&sci_cd->packet_queue_buf);
     if (status != UCS_OK) {
-        goto err_refuse;
+        goto err_disconnect_ctl;
     }
 
     /* Reset only now that recv_segment is the new one, so a late event for
@@ -241,11 +228,10 @@ static void uct_pcie_iface_accept(uct_pcie_iface_t *iface,
     sci_cd->peer_connected   = 0;
     sci_cd->peer_gone        = 0;
 
-    /* The EP polls conn_state, so the segment ID has to land first */
-    sci_cd->ctl_buf->recv_seg_id = sci_cd->recv_segment_id;
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
-    sci_cd->ctl_buf->conn_state = UCT_PCIE_CONN_ACCEPTED;
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    /* The EP reads the state first, so the segment ID has to be there */
+    slot->recv_seg_id = sci_cd->recv_segment_id;
+    ucs_memory_cpu_store_fence();
+    slot->state = UCT_PCIE_INBOX_ACCEPTED;
 
     /* The EP gives up on the answer at its own deadline, which started before
      * the request went out, and doesn't map recv_segment after that. Twice
@@ -259,12 +245,12 @@ static void uct_pcie_iface_accept(uct_pcie_iface_t *iface,
     sci_cd->cd_status = UCT_PCIE_CD_READY;
     return;
 
-err_refuse:
-    sci_cd->ctl_buf->conn_state = UCT_PCIE_CONN_REFUSED;
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+err_disconnect_ctl:
     uct_pcie_segment_disconnect(sci_cd->ctl_segment, sci_cd->ctl_segment_map);
 err_release_cd:
     uct_pcie_iface_conn_desc_release(iface, sci_cd_index);
+err_refuse:
+    slot->state = UCT_PCIE_INBOX_REFUSED;
 }
 
 /* SISCI callback for the connection interrupt. Triggers that arrive while one
@@ -275,7 +261,6 @@ uct_pcie_iface_conn_handler(void *arg, sci_local_interrupt_t interrupt,
 {
     uct_pcie_iface_t *iface = (uct_pcie_iface_t*)arg;
     uct_pcie_inbox_slot_t *slot;
-    uct_pcie_conn_req_t request;
     unsigned int i;
 
     if (sci_error != SCI_ERR_OK) {
@@ -286,17 +271,13 @@ uct_pcie_iface_conn_handler(void *arg, sci_local_interrupt_t interrupt,
 
     for (i = 0; i < UCT_PCIE_INBOX_SLOTS; i++) {
         slot = &iface->inbox[i];
-        if (!slot->pending) {
+        if (slot->state != UCT_PCIE_INBOX_REQUESTED) {
             continue;
         }
 
-        /* The initiator wrote the request before pending. The slot is free
-         * again before the answer goes out, so the initiator's next request
-         * finds it free. */
+        /* The initiator wrote the request before the state */
         ucs_memory_cpu_load_fence();
-        request       = slot->request;
-        slot->pending = 0;
-        uct_pcie_iface_accept(iface, &request);
+        uct_pcie_iface_accept(iface, slot);
     }
 
     return SCI_CALLBACK_CONTINUE;
@@ -459,14 +440,6 @@ static UCS_CLASS_INIT_FUNC(uct_pcie_iface_t, uct_md_h md, uct_worker_h worker,
         goto err_close_vdev_ctl;
     }
 
-    SCIOpen(&self->vdev_refuse, UCT_PCIE_NO_FLAGS, &sci_error);
-    if (sci_error != SCI_ERR_OK) {
-        ucs_error("SCIOpen (vdev_refuse) failed: %s",
-                  SCIGetErrorString(sci_error));
-        status = UCS_ERR_NO_RESOURCE;
-        goto err_close_vdev_setup;
-    }
-
     /* Peers write their ack counters into the control segment */
     control_segment_size = sizeof(*self->ctls) * self->max_eps;
     status = uct_pcie_segment_create_available(sci_md->sci_virtual_device,
@@ -476,7 +449,7 @@ static UCS_CLASS_INIT_FUNC(uct_pcie_iface_t, uct_md_h md, uct_worker_h worker,
                                                &self->ctl_segment_id,
                                                (void**)&self->ctls);
     if (status != UCS_OK) {
-        goto err_close_vdev_refuse;
+        goto err_close_vdev_setup;
     }
 
     /* Initialize connection descriptors. Receive segments are created per
@@ -512,7 +485,7 @@ static UCS_CLASS_INIT_FUNC(uct_pcie_iface_t, uct_md_h md, uct_worker_h worker,
     self->local_index  = i;
     self->inbox_seg_id = UCT_PCIE_INBOX_SEG_ID_BASE + i;
     for (i = 0; i < UCT_PCIE_INBOX_SLOTS; i++) {
-        self->inbox[i].pending = 0;
+        self->inbox[i].state = UCT_PCIE_INBOX_FREE;
     }
 
     /* DMA staging segment for get, large enough for any read */
@@ -562,8 +535,6 @@ err_remove_inbox_seg:
     uct_pcie_segment_remove_available(self->inbox_segment, self->inbox_map);
 err_remove_ctl_seg:
     uct_pcie_segment_remove_available(self->ctl_segment, self->ctl_segment_map);
-err_close_vdev_refuse:
-    SCIClose(self->vdev_refuse, UCT_PCIE_NO_FLAGS, &sci_error);
 err_close_vdev_setup:
     SCIClose(self->vdev_setup, UCT_PCIE_NO_FLAGS, &sci_error);
 err_close_vdev_ctl:
@@ -605,7 +576,6 @@ static UCS_CLASS_CLEANUP_FUNC(uct_pcie_iface_t)
 
     uct_pcie_segment_remove_available(self->ctl_segment, self->ctl_segment_map);
 
-    SCIClose(self->vdev_refuse, UCT_PCIE_NO_FLAGS, &sci_error);
     SCIClose(self->vdev_setup, UCT_PCIE_NO_FLAGS, &sci_error);
     SCIClose(self->vdev_ctl, UCT_PCIE_NO_FLAGS, &sci_error);
     SCIClose(self->vdev_ep, UCT_PCIE_NO_FLAGS, &sci_error);
