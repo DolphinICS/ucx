@@ -13,7 +13,8 @@
 
 #include <uct/base/uct_iov.inl>
 
-/* Unmap this iface's slot in the peer's inbox */
+/* Unmap this iface's slot in the peer's inbox, once the connection request
+ * and answer are done with */
 static void uct_pcie_ep_inbox_disconnect(uct_pcie_ep_t *ep)
 {
     ep->inbox_slot = NULL;
@@ -50,7 +51,9 @@ uct_pcie_ep_send_conn_request(uct_pcie_ep_t *ep, const char **busy_reason)
         return UCS_ERR_BUSY;
     }
 
-    /* Only this iface's slot is mapped */
+    /* Map this iface's slot in the peer's inbox, used to send the connection
+     * request and read the peer's answer. Only mapped until the answer is
+     * read. */
     status = uct_pcie_segment_try_connect(
             iface->vdev_setup, ep->remote_node_id, ep->remote_inbox_seg_id,
             slot_index * sizeof(*slot), sizeof(*slot), NULL, NULL,
@@ -62,9 +65,14 @@ uct_pcie_ep_send_conn_request(uct_pcie_ep_t *ep, const char **busy_reason)
         goto out_disconnect_interrupt;
     }
 
-    /* A read over PCIe, but only once per request. An answer still in the slot
-     * is for an earlier request whose EP gave up waiting. A late ACCEPTED
-     * needs nothing: the peer closes that connection itself. */
+    /* See what this iface's previous request left in the slot. The new
+     * request is only written after this check:
+     * - REQUESTED: the peer hasn't answered it yet, so try again later.
+     * - REFUSED: a late answer to an EP that gave up waiting. The peer never
+     *   wrote that EP's ctl slot, so free the ctl slot now.
+     * - ACCEPTED: also late, but needs nothing here. The peer closes that
+     *   connection itself.
+     * This costs one read over PCIe per request. */
     state = slot->state;
     if (state == UCT_PCIE_INBOX_REQUESTED) {
         *busy_reason = "the peer has not answered the previous request yet";
@@ -75,14 +83,16 @@ uct_pcie_ep_send_conn_request(uct_pcie_ep_t *ep, const char **busy_reason)
         uct_pcie_iface_ctl_slot_refused(iface, &late_request);
     }
 
+    /* Write the request: where this EP's ctl slot is, so the peer can map it
+     * and write acks into it */
     slot->request.node_id        = iface->device_addr;
     slot->request.ctl_segment_id = iface->ctl_segment_id;
     slot->request.ep_conn_index  = ep->ep_conn_index;
 
     /* The peer checks the state first, so the request has to land before it */
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    SCIFlush(NULL, UCT_PCIE_NO_FLAGS);
     slot->state = UCT_PCIE_INBOX_REQUESTED;
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    SCIFlush(NULL, UCT_PCIE_NO_FLAGS);
 
     /* The answer comes back in the slot, so it stays mapped until it's read */
     ep->inbox_segment = inbox_segment;
@@ -121,15 +131,15 @@ static ucs_status_t uct_pcie_ep_read_answer(uct_pcie_ep_t *ep)
     ucs_status_t status;
     uint32_t state;
 
-    /* A read over PCIe, once per progress call while waiting */
+    /* Poll for the peer's answer: one read over PCIe per progress call */
     state = slot->state;
     if (state == UCT_PCIE_INBOX_REQUESTED) {
         if (ucs_get_time() < ep->conn_deadline) {
             return UCS_INPROGRESS;
         }
 
-        /* The next request finds a late answer, see
-         * uct_pcie_ep_send_conn_request */
+        /* Give up. If the answer still comes, the next request from this
+         * iface finds it in the slot, see uct_pcie_ep_send_conn_request. */
         ucs_error("ep %p: no answer to connection request from node %u after"
                   " %d ms", ep, ep->remote_node_id,
                   UCT_PCIE_CONNECT_TIMEOUT_MS);
@@ -156,13 +166,14 @@ static ucs_status_t uct_pcie_ep_read_answer(uct_pcie_ep_t *ep)
     }
 
     slot->state = UCT_PCIE_INBOX_FREE;
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    SCIFlush(NULL, UCT_PCIE_NO_FLAGS);
     uct_pcie_ep_inbox_disconnect(ep);
     return status;
 }
 
-/* Runs on the SISCI callback thread. Only disconnect matters: the peer is gone
- * and the EP can't be used anymore. */
+/* SISCI callback for this EP's mapping of the peer's receive segment (the AM
+ * ring). Only a disconnect matters: the peer is gone and the EP can't be used
+ * anymore. Runs on the SISCI callback thread. */
 static sci_callback_action_t
 uct_pcie_ep_remote_segment_cb(void *arg, sci_remote_segment_t segment,
                               sci_segment_cb_reason_t reason,
@@ -196,8 +207,9 @@ static UCS_CLASS_INIT_FUNC(uct_pcie_ep_t, const uct_ep_params_t *params)
     ucs_debug("ep %p connecting to node %u interrupt %u", self,
               self->remote_node_id, iface_addr->interrupt_no);
 
-    /* This EP's ack slot in the iface control segment. No lock needed,
-     * multi-threaded workers are refused at iface init. */
+    /* This EP's ack slot in the local iface's ctl segment, written by the
+     * peer. No lock needed, since multi-threaded workers are refused at
+     * iface init. */
     status = uct_pcie_iface_ctl_slot_get(iface, &ep_conn_index);
     if (status != UCS_OK) {
         ucs_error("iface %p: all %u endpoint slots are in use or closing",
@@ -222,9 +234,11 @@ static UCS_CLASS_INIT_FUNC(uct_pcie_ep_t, const uct_ep_params_t *params)
     return UCS_OK;
 }
 
-/* Called from progress for the first EP in the iface's connecting_eps only.
- * An iface has one slot in each peer's inbox, so one request in flight at a
- * time. */
+/* Move this EP's connection setup one step along: send the request, read the
+ * answer, then map the receive segment the peer created for it. Returns
+ * UCS_INPROGRESS until that's done or has failed. Called from iface progress
+ * for the first EP in connecting_eps only: an iface has one slot in each
+ * peer's inbox, so one request in flight at a time. */
 ucs_status_t uct_pcie_ep_progress_connect(uct_pcie_ep_t *ep)
 {
     uct_pcie_iface_t *iface = ucs_derived_of(ep->super.super.iface,
@@ -236,7 +250,8 @@ ucs_status_t uct_pcie_ep_progress_connect(uct_pcie_ep_t *ep)
     ucs_assertv(ep->conn_status == UCS_INPROGRESS, "ep %p conn_status %s", ep,
                 ucs_status_string(ep->conn_status));
 
-    /* The timeout covers sending the request and waiting for the answer */
+    /* One deadline for the whole setup: sending the request, waiting for the
+     * answer and mapping the receive segment */
     if (ep->conn_step == UCT_PCIE_EP_CONN_QUEUED) {
         ep->conn_step     = UCT_PCIE_EP_CONN_SENDING;
         ep->conn_deadline = uct_pcie_connect_deadline();
@@ -351,7 +366,9 @@ UCS_CLASS_DEFINE(uct_pcie_ep_t, uct_base_ep_t);
 UCS_CLASS_DEFINE_NEW_FUNC(uct_pcie_ep_t, uct_ep_t, const uct_ep_params_t*);
 UCS_CLASS_DEFINE_DELETE_FUNC(uct_pcie_ep_t, uct_ep_t);
 
-/* AM sends write into the receive segment, mapped once the peer answers */
+/* Whether AM sends can go yet: they write into the peer's receive segment,
+ * which is only mapped once connection setup is done. NO_RESOURCE while
+ * connecting, or the setup error if it failed. */
 static UCS_F_ALWAYS_INLINE ucs_status_t
 uct_pcie_ep_check_conn(const uct_pcie_ep_t *ep)
 {
@@ -389,7 +406,7 @@ ucs_status_t uct_pcie_ep_put_short(uct_ep_h tl_ep, const void *buffer,
                 "seg_offset %zu length %u", seg_offset, length);
 
     memcpy(UCS_PTR_BYTE_OFFSET(pcie_rkey->va, seg_offset), buffer, length);
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    SCIFlush(NULL, UCT_PCIE_NO_FLAGS);
     UCT_TL_EP_STAT_OP(ucs_derived_of(tl_ep, uct_base_ep_t), PUT, SHORT,
                       length);
     return UCS_OK;
@@ -410,7 +427,7 @@ ssize_t uct_pcie_ep_put_bcopy(uct_ep_h tl_ep, uct_pack_callback_t pack_cb,
     length = pack_cb(UCS_PTR_BYTE_OFFSET(pcie_rkey->va, seg_offset), arg);
     ucs_assertv(seg_offset + (size_t)length <= UCT_PCIE_RMA_SEG_SIZE,
                 "seg_offset %zu length %zd", seg_offset, length);
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    SCIFlush(NULL, UCT_PCIE_NO_FLAGS);
     UCT_TL_EP_STAT_OP(ucs_derived_of(tl_ep, uct_base_ep_t), PUT, BCOPY,
                       length);
     return length;
@@ -436,7 +453,7 @@ uct_pcie_iface_dma_transfer(uct_pcie_iface_t *iface,
         return UCS_ERR_IO_ERROR;
     }
 
-    /* sci_error only covers the wait call, the transfer result is dma_state */
+    /* sci_error only covers the wait call; the transfer result is dma_state */
     dma_state = SCIWaitForDMAQueue(iface->dma_queue, SCI_INFINITE_TIMEOUT,
                                    UCT_PCIE_NO_FLAGS, &sci_error);
     if ((sci_error != SCI_ERR_OK) || (dma_state != SCI_DMAQUEUE_DONE)) {
@@ -472,8 +489,9 @@ ucs_status_t uct_pcie_ep_put_zcopy(uct_ep_h tl_ep, const uct_iov_t *iov,
     UCT_TL_EP_STAT_OP(ucs_derived_of(tl_ep, uct_base_ep_t), PUT, ZCOPY,
                       total_len);
 
-    /* Pool-backed source: DMA segment to segment, no local copy. The
-     * range check stays behind the threshold so small puts don't pay it. */
+    /* Large put from a buffer in the MD's RMA segment: DMA straight from
+     * that segment, with no copy. The range check stays behind the threshold so
+     * small puts don't pay it. */
     if ((total_len > UCT_PCIE_PUT_DMA_THRESHOLD) && (iovcnt == 1) &&
         (iov[0].count == 1)) {
         src_offset  = UCS_PTR_BYTE_DIFF(md->rma_buf, iov[0].buffer);
@@ -493,7 +511,7 @@ ucs_status_t uct_pcie_ep_put_zcopy(uct_ep_h tl_ep, const uct_iov_t *iov,
                       UCS_PTR_BYTE_OFFSET(pcie_rkey->va, seg_offset),
                       total_len);
 
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    SCIFlush(NULL, UCT_PCIE_NO_FLAGS);
     return UCS_OK;
 }
 
@@ -548,7 +566,7 @@ static void uct_pcie_ep_read(const uct_pcie_rkey_t *pcie_rkey,
         return;
     }
 
-    /* dest is in the MD pool: DMA straight into it */
+    /* dest is in the MD's RMA segment: DMA straight into it */
     if (dest_in_pool &&
         (uct_pcie_iface_dma_transfer(iface, md->rma_seg, (size_t)dest_offset,
                                      pcie_rkey->segment, seg_offset, length,
@@ -618,7 +636,9 @@ ucs_status_t uct_pcie_ep_get_zcopy(uct_ep_h tl_ep, const uct_iov_t *iov,
     return UCS_OK;
 }
 
-/* Slot layout: [ uct_pcie_am_hdr_t | uint64_t header | payload ] */
+/* Send an AM by writing it into the next slot of the AM ring, in the receive
+ * segment the peer created for this EP. Slot layout:
+ * [ uct_pcie_am_hdr_t | uint64_t header | payload ] */
 ucs_status_t uct_pcie_ep_am_short(uct_ep_h tl_ep, uint8_t id, uint64_t header,
                                   const void *payload, unsigned length)
 {
@@ -635,7 +655,7 @@ ucs_status_t uct_pcie_ep_am_short(uct_ep_h tl_ep, uint8_t id, uint64_t header,
         return status;
     }
 
-    /* No free slot until the peer acks */
+    /* AM ring full: no free slot until the peer acks one */
     if (ep->ep_conn_seq_num - ctl->ep_conn_ack > iface->packet_queue_len) {
         return UCS_ERR_NO_RESOURCE;
     }
@@ -655,9 +675,9 @@ ucs_status_t uct_pcie_ep_am_short(uct_ep_h tl_ep, uint8_t id, uint64_t header,
     am_hdr            = (uct_pcie_am_hdr_t*)&ep->remote_seg_buf[slot_offset];
     am_hdr->am_id     = id;
     am_hdr->am_length = length + sizeof(header);
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    SCIFlush(NULL, UCT_PCIE_NO_FLAGS);
     am_hdr->am_message_posted = 1;
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    SCIFlush(NULL, UCT_PCIE_NO_FLAGS);
 
     uct_iface_trace_am(&iface->super, UCT_AM_TRACE_TYPE_SEND, id,
                        (void*)&ep->remote_seg_buf[payload_offset],
@@ -668,7 +688,8 @@ ucs_status_t uct_pcie_ep_am_short(uct_ep_h tl_ep, uint8_t id, uint64_t header,
     return UCS_OK;
 }
 
-/* Slot layout: [ uct_pcie_am_hdr_t | iov[0] | iov[1] | ... ] */
+/* Like am_short, with the payload from an iov. AM ring slot layout:
+ * [ uct_pcie_am_hdr_t | iov[0] | iov[1] | ... ] */
 ucs_status_t uct_pcie_ep_am_short_iov(uct_ep_h tl_ep, uint8_t id,
                                       const uct_iov_t *iov, size_t iovcnt)
 {
@@ -688,7 +709,7 @@ ucs_status_t uct_pcie_ep_am_short_iov(uct_ep_h tl_ep, uint8_t id,
         return status;
     }
 
-    /* No free slot until the peer acks */
+    /* AM ring full: no free slot until the peer acks one */
     if (ep->ep_conn_seq_num - ctl->ep_conn_ack > iface->packet_queue_len) {
         return UCS_ERR_NO_RESOURCE;
     }
@@ -714,9 +735,9 @@ ucs_status_t uct_pcie_ep_am_short_iov(uct_ep_h tl_ep, uint8_t id,
     am_hdr            = (uct_pcie_am_hdr_t*)&ep->remote_seg_buf[slot_offset];
     am_hdr->am_id     = id;
     am_hdr->am_length = iov_total_len;
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    SCIFlush(NULL, UCT_PCIE_NO_FLAGS);
     am_hdr->am_message_posted = 1;
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    SCIFlush(NULL, UCT_PCIE_NO_FLAGS);
 
     uct_iface_trace_am(&iface->super, UCT_AM_TRACE_TYPE_SEND, id,
                        (void*)&ep->remote_seg_buf[payload_offset],
@@ -727,7 +748,8 @@ ucs_status_t uct_pcie_ep_am_short_iov(uct_ep_h tl_ep, uint8_t id,
     return UCS_OK;
 }
 
-/* Slot layout: [ uct_pcie_am_hdr_t | packed payload ] */
+/* Like am_short, with the payload packed by pack_cb. AM ring slot layout:
+ * [ uct_pcie_am_hdr_t | packed payload ] */
 ssize_t uct_pcie_ep_am_bcopy(uct_ep_h tl_ep, uint8_t id,
                              uct_pack_callback_t pack_cb, void *arg,
                              unsigned flags)
@@ -746,7 +768,7 @@ ssize_t uct_pcie_ep_am_bcopy(uct_ep_h tl_ep, uint8_t id,
         return status;
     }
 
-    /* No free slot until the peer acks */
+    /* AM ring full: no free slot until the peer acks one */
     if (ep->ep_conn_seq_num - ctl->ep_conn_ack > iface->packet_queue_len) {
         return UCS_ERR_NO_RESOURCE;
     }
@@ -764,9 +786,9 @@ ssize_t uct_pcie_ep_am_bcopy(uct_ep_h tl_ep, uint8_t id,
     /* Flush so the payload lands before the posted flag */
     am_hdr->am_id     = id;
     am_hdr->am_length = length;
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    SCIFlush(NULL, UCT_PCIE_NO_FLAGS);
     am_hdr->am_message_posted = 1;
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    SCIFlush(NULL, UCT_PCIE_NO_FLAGS);
 
     uct_iface_trace_am(&iface->super, UCT_AM_TRACE_TYPE_SEND, id,
                        (void*)&ep->remote_seg_buf[payload_offset], length,
@@ -777,7 +799,8 @@ ssize_t uct_pcie_ep_am_bcopy(uct_ep_h tl_ep, uint8_t id,
     return length;
 }
 
-/* Slot layout: [ uct_pcie_am_hdr_t | header | iov payload ] */
+/* Like am_short, with a header of any length and the payload from an iov.
+ * AM ring slot layout: [ uct_pcie_am_hdr_t | header | iov payload ] */
 ucs_status_t uct_pcie_ep_am_zcopy(uct_ep_h uct_ep, uint8_t id,
                                   const void *header, unsigned header_length,
                                   const uct_iov_t *iov, size_t iovcnt,
@@ -802,7 +825,7 @@ ucs_status_t uct_pcie_ep_am_zcopy(uct_ep_h uct_ep, uint8_t id,
         return status;
     }
 
-    /* No free slot until the peer acks */
+    /* AM ring full: no free slot until the peer acks one */
     if (ep->ep_conn_seq_num - ctl->ep_conn_ack > iface->packet_queue_len) {
         return UCS_ERR_NO_RESOURCE;
     }
@@ -829,9 +852,9 @@ ucs_status_t uct_pcie_ep_am_zcopy(uct_ep_h uct_ep, uint8_t id,
                 bytes_copied, iov_total_len);
 
     /* Flush so the payload lands before the posted flag */
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    SCIFlush(NULL, UCT_PCIE_NO_FLAGS);
     am_hdr->am_message_posted = 1;
-    SCIFlush(NULL, SCI_FLAG_FLUSH_CPU_BUFFERS_ONLY);
+    SCIFlush(NULL, UCT_PCIE_NO_FLAGS);
 
     uct_iface_trace_am(&iface->super, UCT_AM_TRACE_TYPE_SEND, id, dest_hdr,
                        header_length + iov_total_len, "TX: AM_ZCOPY");
