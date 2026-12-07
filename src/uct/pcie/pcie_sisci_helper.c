@@ -215,7 +215,6 @@ uct_pcie_segment_try_connect(sci_desc_t sd, unsigned int node_id,
         return UCS_ERR_BUSY;
     }
 
-    /* TODO: maybe keep the volatile qualifier? */
     buf = SCIMapRemoteSegment(segment, &segment_map, offset, size, NULL,
                               UCT_PCIE_NO_FLAGS, &sci_error);
     if (sci_error != SCI_ERR_OK) {
