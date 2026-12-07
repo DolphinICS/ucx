@@ -12,7 +12,7 @@
 #include <ucs/debug/log.h>
 
 /* Create, prepare and map a local segment with SCICreateSegment's segment_id
- * and flags. UCS_ERR_BUSY, not logged, if segment_id is taken. */
+ * and flags. Returns UCS_ERR_BUSY (not logged) if segment_id is taken. */
 static ucs_status_t
 uct_pcie_segment_create_common(sci_desc_t sd, size_t size,
                                unsigned int segment_id, unsigned int flags,
@@ -304,7 +304,7 @@ uct_pcie_segment_try_connect_full(sci_desc_t sd, unsigned int node_id,
 
 err_disconnect_segment:
     SCIDisconnectSegment(segment, UCT_PCIE_NO_FLAGS, &sci_error);
-    return UCS_ERR_NO_RESOURCE;
+    return UCS_ERR_IO_ERROR;
 }
 
 void uct_pcie_segment_disconnect(sci_remote_segment_t segment,

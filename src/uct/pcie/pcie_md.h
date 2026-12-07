@@ -20,12 +20,12 @@ typedef struct {
     sci_desc_t          sci_virtual_device;
     unsigned int        node_id;
     /* RMA segment, pre-allocated at md_open with UCT_PCIE_RMA_SEG_SIZE bytes.
-     * mem_alloc hands out ranges of it, peers map it through the rkey */
+     * mem_alloc hands out ranges of it; peers map it through the rkey. */
     sci_local_segment_t rma_seg;
     sci_map_t           rma_seg_map;
     void                *rma_buf; /* local VA of segment start (this process) */
     unsigned int        rma_seg_id;
-    /* Unallocated ranges of the segment, uct_pcie_free_range_t sorted by
+    /* Unallocated ranges of the segment as uct_pcie_free_range_t, sorted by
      * offset, with no two adjacent */
     ucs_list_link_t     free_ranges;
     ucs_spinlock_t      alloc_lock; /* Protects free_ranges */
@@ -54,7 +54,7 @@ typedef struct {
     unsigned int    segments; /* Connected through sd */
 } uct_pcie_rkey_desc_t;
 
-/* Unpacked rkey, also the uct_rkey_t: a peer's RMA segment mapped in this
+/* Unpacked rkey (also the uct_rkey_t): a peer's RMA segment mapped in this
  * process. Every rkey for the same segment shares one, see
  * uct_pcie_md_rkey_unpack. */
 typedef struct {
@@ -70,7 +70,7 @@ typedef struct {
     void                 *va;
 } uct_pcie_rkey_t;
 
-/* Handle returned by mem_alloc, a range of the MD's RMA segment. mem_free
+/* Handle returned by mem_alloc for a range of the MD's RMA segment. mem_free
  * gives the range back to the MD. */
 typedef struct {
     void   *ptr; /* md->rma_buf + offset */

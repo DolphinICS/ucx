@@ -12,7 +12,7 @@
 
 
 /**
- * Deadline for retrying a SISCI connect, UCT_PCIE_CONNECT_TIMEOUT_MS from now.
+ * Deadline for retrying a SISCI connect: UCT_PCIE_CONNECT_TIMEOUT_MS from now.
  */
 static UCS_F_ALWAYS_INLINE ucs_time_t uct_pcie_connect_deadline()
 {
@@ -139,7 +139,7 @@ uct_pcie_segment_connect(sci_desc_t sd, unsigned int node_id,
  *                             UCS_ERR_BUSY is returned.
  *
  * @return UCS_OK on success, UCS_ERR_BUSY if the connect failed and may be
- *         retried, UCS_ERR_NO_RESOURCE if mapping failed.
+ *         retried, UCS_ERR_IO_ERROR if mapping failed.
  */
 ucs_status_t
 uct_pcie_segment_try_connect_full(sci_desc_t sd, unsigned int node_id,

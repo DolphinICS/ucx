@@ -24,6 +24,16 @@ typedef enum {
                                 * slot */
 } uct_pcie_ep_conn_step_t;
 
+/* An EP to one peer iface. What it holds, and where each part lives:
+ * - ctl slot (ep_conn_index): local, in this iface's ctl segment. The peer
+ *   maps it and writes acks into it.
+ * - inbox slot (inbox_*): remote. This iface's slot in the peer iface's
+ *   inbox, where the connection request goes and the peer's answer comes
+ *   back. Mapped only during the handshake for a brief information exchange.
+ * - receive segment (remote_seg_*, remote_segment): remote, created by the
+ *   peer iface for this EP. The AM ring this EP writes packets into.
+ * The peer's side of the connection is a connection descriptor in its
+ * iface's sci_cds, not an EP. */
 typedef struct {
     uct_base_ep_t        super;
     unsigned int         remote_seg_id;
@@ -40,27 +50,26 @@ typedef struct {
 
     /* UCS_INPROGRESS until the peer answers the connection request and
      * remote_segment is mapped, then UCS_OK, or the error that failed it. AM
-     * sends need it, put and get only need the rkey. */
+     * sends need it; put and get only need the rkey. */
     ucs_status_t         conn_status;
-    /* Peer iface's connection interrupt and inbox, from
-     * uct_pcie_iface_addr_t */
+    /* Used to reach remote iface. Matches uct_pcie_iface_addr_t */
     unsigned int         remote_interrupt_no;
     unsigned int         remote_inbox_seg_id;
     /* Handshake step while conn_status is UCS_INPROGRESS */
     uct_pcie_ep_conn_step_t conn_step;
-    /* When to give up on the handshake, set when sending starts */
+    /* When to give up on the handshake. Set when sending starts. */
     ucs_time_t           conn_deadline;
-    /* This iface's slot in the peer's inbox, mapped while waiting for the
-     * answer. NULL when not mapped. */
+    /* This iface's slot in the peer's inbox, where the connection request
+     * went. Mapped while waiting for the answer. NULL when not mapped. */
     sci_remote_segment_t inbox_segment;
     sci_map_t            inbox_map;
     volatile uct_pcie_inbox_slot_t *inbox_slot;
     /* In the iface's connecting_eps while conn_status is UCS_INPROGRESS */
     ucs_list_link_t      conn_list;
 
-    /* Set to 1 at EP creation, cleared to 0 by the SISCI disconnect callback
-     * on remote_segment. Read by ep_is_connected. volatile because the
-     * callback runs on the SISCI callback thread. */
+    /* Whether the peer is still there. For ep_is_connected. Set at EP
+     * creation and cleared by the SISCI disconnect callback on remote_segment.
+     * volatile because the callback runs on the SISCI callback thread. */
     volatile int         is_connected;
 } uct_pcie_ep_t;
 

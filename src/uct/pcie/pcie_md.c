@@ -69,7 +69,7 @@ static ucs_status_t uct_pcie_md_query(uct_md_h md, uct_md_attr_v2_t *attr)
     return UCS_OK;
 }
 
-/* Hand out the first free range of the RMA segment that fits, first fit */
+/* Hand out the first free range of the RMA segment that fits (first fit) */
 static ucs_status_t
 uct_pcie_mem_alloc(uct_md_h uct_md, size_t *length_p, void **address_p,
                    ucs_memory_type_t mem_type, ucs_sys_device_t sys_dev,
