@@ -3,20 +3,20 @@
  * See file LICENSE for terms.
  */
 
-#ifndef UCT_PCIE_SISCI_HELPER_H
-#define UCT_PCIE_SISCI_HELPER_H
+#ifndef UCT_SISCI_API_HELPER_H
+#define UCT_SISCI_API_HELPER_H
 
-#include "pcie_iface.h"
+#include "sisci_iface.h"
 
 #include <ucs/time/time.h>
 
 
 /**
- * Deadline for retrying a SISCI connect: UCT_PCIE_CONNECT_TIMEOUT_MS from now.
+ * Deadline for retrying a SISCI connect: UCT_SISCI_CONNECT_TIMEOUT_MS from now.
  */
-static UCS_F_ALWAYS_INLINE ucs_time_t uct_pcie_connect_deadline()
+static UCS_F_ALWAYS_INLINE ucs_time_t uct_sisci_connect_deadline()
 {
-    return ucs_get_time() + ucs_time_from_msec(UCT_PCIE_CONNECT_TIMEOUT_MS);
+    return ucs_get_time() + ucs_time_from_msec(UCT_SISCI_CONNECT_TIMEOUT_MS);
 }
 
 
@@ -33,21 +33,21 @@ static UCS_F_ALWAYS_INLINE ucs_time_t uct_pcie_connect_deadline()
  *
  * @return UCS_OK on success, UCS_ERR_NO_RESOURCE on failure.
  */
-ucs_status_t uct_pcie_segment_create(sci_desc_t sd, size_t size,
-                                     sci_local_segment_t *segment_p,
-                                     sci_map_t *segment_map_p,
-                                     unsigned int *segment_id_p, void **buf_p);
+ucs_status_t uct_sisci_segment_create(sci_desc_t sd, size_t size,
+                                      sci_local_segment_t *segment_p,
+                                      sci_map_t *segment_map_p,
+                                      unsigned int *segment_id_p, void **buf_p);
 
 
 /**
- * Unmap and remove a segment created by @ref uct_pcie_segment_create.
+ * Unmap and remove a segment created by @ref uct_sisci_segment_create.
  */
-void uct_pcie_segment_remove(sci_local_segment_t segment,
-                             sci_map_t segment_map);
+void uct_sisci_segment_remove(sci_local_segment_t segment,
+                              sci_map_t segment_map);
 
 
 /**
- * Same as @ref uct_pcie_segment_create, then make the segment available for
+ * Same as @ref uct_sisci_segment_create, then make the segment available for
  * remote connections.
  *
  * @param [in]  callback       Optional local segment callback, NULL for none.
@@ -55,7 +55,7 @@ void uct_pcie_segment_remove(sci_local_segment_t segment,
  * @param [in]  callback_arg   Argument passed to callback.
  */
 ucs_status_t
-uct_pcie_segment_create_available(sci_desc_t sd, size_t size,
+uct_sisci_segment_create_available(sci_desc_t sd, size_t size,
                                   sci_cb_local_segment_t callback,
                                   void *callback_arg,
                                   sci_local_segment_t *segment_p,
@@ -64,30 +64,30 @@ uct_pcie_segment_create_available(sci_desc_t sd, size_t size,
 
 
 /**
- * Same as @ref uct_pcie_segment_create_available, but with the given segment
+ * Same as @ref uct_sisci_segment_create_available, but with the given segment
  * ID instead of one SISCI picks.
  *
  * @return UCS_OK on success, UCS_ERR_BUSY if segment_id is already used on
  *         this node (not logged), UCS_ERR_NO_RESOURCE on other failures.
  */
 ucs_status_t
-uct_pcie_segment_create_available_id(sci_desc_t sd, size_t size,
-                                     unsigned int segment_id,
-                                     sci_local_segment_t *segment_p,
-                                     sci_map_t *segment_map_p, void **buf_p);
+uct_sisci_segment_create_available_id(sci_desc_t sd, size_t size,
+                                      unsigned int segment_id,
+                                      sci_local_segment_t *segment_p,
+                                      sci_map_t *segment_map_p, void **buf_p);
 
 
 /**
- * Make a segment created by @ref uct_pcie_segment_create_available or
- * @ref uct_pcie_segment_create_available_id unavailable, then unmap and
+ * Make a segment created by @ref uct_sisci_segment_create_available or
+ * @ref uct_sisci_segment_create_available_id unavailable, then unmap and
  * remove it.
  */
-void uct_pcie_segment_remove_available(sci_local_segment_t segment,
-                                       sci_map_t segment_map);
+void uct_sisci_segment_remove_available(sci_local_segment_t segment,
+                                        sci_map_t segment_map);
 
 
 /**
- * One attempt at what @ref uct_pcie_segment_connect does, for callers that
+ * One attempt at what @ref uct_sisci_segment_connect does, for callers that
  * retry from progress.
  *
  * @return UCS_OK on success, UCS_ERR_BUSY with the SISCI error in
@@ -95,18 +95,18 @@ void uct_pcie_segment_remove_available(sci_local_segment_t segment,
  *         UCS_ERR_IO_ERROR if mapping failed.
  */
 ucs_status_t
-uct_pcie_segment_try_connect(sci_desc_t sd, unsigned int node_id,
-                             unsigned int segment_id, size_t offset,
-                             size_t size, sci_cb_remote_segment_t callback,
-                             void *callback_arg,
-                             sci_remote_segment_t *segment_p,
-                             sci_map_t *segment_map_p, volatile void **buf_p,
-                             sci_error_t *connect_error);
+uct_sisci_segment_try_connect(sci_desc_t sd, unsigned int node_id,
+                              unsigned int segment_id, size_t offset,
+                              size_t size, sci_cb_remote_segment_t callback,
+                              void *callback_arg,
+                              sci_remote_segment_t *segment_p,
+                              sci_map_t *segment_map_p, volatile void **buf_p,
+                              sci_error_t *connect_error);
 
 
 /**
  * Connect to a remote SISCI segment and map size bytes of it from offset.
- * Retries the connect for up to UCT_PCIE_CONNECT_TIMEOUT_MS.
+ * Retries the connect for up to UCT_SISCI_CONNECT_TIMEOUT_MS.
  *
  * @param [in]  sd             SISCI virtual device descriptor.
  * @param [in]  node_id        Remote SISCI node ID.
@@ -124,11 +124,11 @@ uct_pcie_segment_try_connect(sci_desc_t sd, unsigned int node_id,
  *         UCS_ERR_IO_ERROR if mapping failed.
  */
 ucs_status_t
-uct_pcie_segment_connect(sci_desc_t sd, unsigned int node_id,
-                         unsigned int segment_id, size_t offset, size_t size,
-                         sci_cb_remote_segment_t callback, void *callback_arg,
-                         sci_remote_segment_t *segment_p,
-                         sci_map_t *segment_map_p, volatile void **buf_p);
+uct_sisci_segment_connect(sci_desc_t sd, unsigned int node_id,
+                          unsigned int segment_id, size_t offset, size_t size,
+                          sci_cb_remote_segment_t callback, void *callback_arg,
+                          sci_remote_segment_t *segment_p,
+                          sci_map_t *segment_map_p, volatile void **buf_p);
 
 
 /**
@@ -142,7 +142,7 @@ uct_pcie_segment_connect(sci_desc_t sd, unsigned int node_id,
  *         retried, UCS_ERR_IO_ERROR if mapping failed.
  */
 ucs_status_t
-uct_pcie_segment_try_connect_full(sci_desc_t sd, unsigned int node_id,
+uct_sisci_segment_try_connect_full(sci_desc_t sd, unsigned int node_id,
                                   unsigned int segment_id,
                                   sci_remote_segment_t *segment_p,
                                   sci_map_t *segment_map_p,
@@ -151,10 +151,11 @@ uct_pcie_segment_try_connect_full(sci_desc_t sd, unsigned int node_id,
 
 
 /**
- * Unmap and disconnect a segment connected by @ref uct_pcie_segment_connect,
- * @ref uct_pcie_segment_try_connect or @ref uct_pcie_segment_try_connect_full.
+ * Unmap and disconnect a segment connected by @ref uct_sisci_segment_connect,
+ * @ref uct_sisci_segment_try_connect or
+ * @ref uct_sisci_segment_try_connect_full.
  */
-void uct_pcie_segment_disconnect(sci_remote_segment_t segment,
-                                 sci_map_t segment_map);
+void uct_sisci_segment_disconnect(sci_remote_segment_t segment,
+                                  sci_map_t segment_map);
 
 #endif

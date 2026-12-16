@@ -7,7 +7,7 @@ sisci_happy="no"
 
 AC_ARG_WITH([sisci],
             [AS_HELP_STRING([--with-sisci=(DIR)],
-                            [Enable the pcie transport using SISCI from DIR
+                            [Enable the sisci transport using SISCI from DIR
                              (default is guess, /opt/DIS).])],
             [], [with_sisci=guess])
 
@@ -51,11 +51,11 @@ AS_IF([test "x$with_sisci" != xno],
              [AC_SUBST([SISCI_CPPFLAGS], [$sisci_cppflags])
               AC_SUBST([SISCI_LDFLAGS], [$sisci_ldflags])
               AC_SUBST([SISCI_LIBS], [-lsisci])
-              uct_modules="${uct_modules}:pcie"],
+              uct_modules="${uct_modules}:sisci"],
              [AS_IF([test "x$with_sisci" != xguess],
                     [AC_MSG_ERROR([SISCI requested but sisci_api.h or libsisci could not be found in $sisci_dir])],
-                    [AC_MSG_NOTICE([SISCI not found in $sisci_dir, the pcie transport will not be built])])])
+                    [AC_MSG_NOTICE([SISCI not found in $sisci_dir, the sisci transport will not be built])])])
       ])
 
 AM_CONDITIONAL([HAVE_SISCI], [test "x$sisci_happy" = xyes])
-AC_CONFIG_FILES([src/uct/pcie/Makefile])
+AC_CONFIG_FILES([src/uct/sisci/Makefile])
